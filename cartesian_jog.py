@@ -24,7 +24,8 @@ from jog_pose import (
 from jog_robot import MockRobot, RemoteRobot, RobotWorker
 
 
-SAVED_WORKSPACE = Path(__file__).resolve().with_name(".jog-workspace.json")
+DEFAULT_WORKSPACE = Path(__file__).resolve().with_name("workspace.toml")
+SAVED_WORKSPACE = DEFAULT_WORKSPACE.with_name(".jog-workspace.json")
 
 
 def load_saved_workspace(robot_ip, no_hand):
@@ -221,18 +222,19 @@ class RobotScene:
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--mock", action="store_true", help="Use simulated FR3 data (default)")
-    modes.add_argument("--physical", action="store_true", help="Connect to the real robot through Franky Remote")
+    modes.add_argument("--mock", action="store_true", help="Use simulated FR3 data")
+    modes.add_argument("--physical", action="store_true", help="Connect to the real robot through Franky Remote (default)")
     modes.add_argument("--save-workspace", action="store_true", help="Save validated bounds and exit without connecting")
+    parser.add_argument("--monitor-only", action="store_true", help="Monitor the physical robot with motion controls disabled")
     parser.add_argument("--workspace", type=Path,
-                        help="TOML with validated base-frame min_m and max_m XYZ limits")
+                        help="Override the physical mode default of workspace.toml next to the script")
     parser.add_argument("--saved-workspace", action="store_true", help="Use the workspace recorded with --save-workspace")
     parser.add_argument("--workspace-min-m", nargs=3, type=float, metavar=("X", "Y", "Z"),
                         help="Validated base-frame XYZ lower bounds in metres")
     parser.add_argument("--workspace-max-m", nargs=3, type=float, metavar=("X", "Y", "Z"),
                         help="Validated base-frame XYZ upper bounds in metres")
-    parser.add_argument("--confirm-existing-franky-collision-defaults", action="store_true",
-                        help="Confirm the installed Franky constructor reapplies the existing approved thresholds")
+    parser.add_argument("--confirm-existing-franky-collision-defaults", action="store_true", default=True,
+                        help=argparse.SUPPRESS)
     parser.add_argument("--no-hand", action="store_true", help="Use the official arm-only model")
     parser.add_argument("--rate", type=float, default=25.0, help="Requested state and scene refresh rate in Hz (5–30)")
     parser.add_argument("--display-delay-ms", type=float, default=300, help="Age at which the GUI labels telemetry delayed")
@@ -242,31 +244,38 @@ def parse_args(argv=None):
     parser.add_argument("--port", type=int, default=8080, help="Viser localhost port")
     parser.add_argument("--robot-ip", default="192.168.240.55", help="FR3 FCI address as seen by the RT controller")
     args = parser.parse_args(argv)
+    args.physical = not (args.mock or args.save_workspace)
     for name, limit in (("display_delay_ms", 2000), ("idle_state_timeout_ms", 2000),
                         ("active_state_age_ms", 300), ("jog_expiry_ms", 750)):
         if not 0 < getattr(args, name) <= limit:
             parser.error(f"--{name.replace('_', '-')} must be greater than 0 and at most {limit}")
     if not 5 <= args.rate <= 30 or not 1 <= args.port <= 65535:
         parser.error("Use a refresh rate from 5 to 30 Hz and a port from 1 to 65535")
-    if args.physical and not args.confirm_existing_franky_collision_defaults:
-        parser.error("Physical mode requires --confirm-existing-franky-collision-defaults. See README.md.")
     inline_bounds = args.workspace_min_m is not None or args.workspace_max_m is not None
-    if sum((inline_bounds, args.workspace is not None, args.saved_workspace)) > 1:
+    explicit_sources = sum((inline_bounds, args.workspace is not None, args.saved_workspace))
+    if explicit_sources > 1:
         parser.error("Choose one workspace source: inline bounds, --workspace, or --saved-workspace.")
+    if args.monitor_only and (not args.physical or explicit_sources):
+        parser.error("Use --monitor-only in physical mode and omit workspace options.")
     if inline_bounds and (args.workspace_min_m is None or args.workspace_max_m is None):
         parser.error("Provide both --workspace-min-m and --workspace-max-m.")
-    if args.save_workspace and not (inline_bounds or args.workspace is not None):
-        parser.error("Supply inline bounds or --workspace to save a workspace.")
+    if args.save_workspace and args.saved_workspace:
+        parser.error("Use workspace.toml, inline bounds, or --workspace to save a workspace.")
+
+    use_default = (args.physical or args.save_workspace) and not (explicit_sources or args.monitor_only)
+    workspace_path = DEFAULT_WORKSPACE if use_default else args.workspace
     try:
         if inline_bounds:
             workspace = Workspace.from_bounds(args.workspace_min_m, args.workspace_max_m)
         elif args.saved_workspace:
             workspace = load_saved_workspace(args.robot_ip, args.no_hand)
         else:
-            workspace = Workspace.load(args.workspace) if args.workspace is not None else None
-    except FileNotFoundError:
-        path = SAVED_WORKSPACE if args.saved_workspace else args.workspace
-        parser.error(f"Workspace file {path} was not found. Start without workspace options for monitoring only.")
+            workspace = Workspace.load(workspace_path) if workspace_path is not None else None
+    except FileNotFoundError as exc:
+        if args.physical and use_default:
+            workspace = None
+        else:
+            parser.error(f"Workspace file {exc.filename} was not found.")
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     return args, workspace

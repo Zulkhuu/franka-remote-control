@@ -117,7 +117,7 @@ class RemoteRobot:
             if remaining <= 0:
                 raise TimeoutError("Franky Remote startup exceeded its deadline")
             self.conn._config["sync_request_timeout"] = remaining
-            # The CLI requires verification that these constructor defaults match the lab setup.
+            # Franky applies its collision defaults when constructing the Robot.
             self.robot = self.api.Robot(address, relative_dynamics_factor=MAX_DYNAMICS,
                                         realtime_config=self.api.RealtimeConfig.Enforce)
             self.conn._config["sync_request_timeout"] = RPC_TIMEOUT

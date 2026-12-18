@@ -24,16 +24,16 @@ uv run --locked python -m unittest discover -s tests -v
 
 ## Physical mode
 
-Confirm that the installed Franky `Robot` constructor reapplies the lab's existing, approved FCI collision settings. Upstream Franky 2.1.0 explicitly reapplies the same **20 N·m joint torque and 30 N Cartesian force thresholds** on all axes and in all threshold slots at construction. Use the flag below only if the installed constructor applies exactly the already approved settings. If a different profile is in use, pause physical setup until the lab can provide a Franky entry point that preserves that profile. [Franky 2.1.0 constructor](https://github.com/timschneider42/franky/blob/v2.1.0/src/robot.cpp), [Python defaults](https://github.com/timschneider42/franky/blob/v2.1.0/python/bind_robot.cpp)
+Physical mode is the default. The Franky `Robot` constructor applies collision thresholds when it connects, including in monitor-only mode. Verify that these thresholds match the lab's approved FCI profile before starting a physical session. Franky 2.1.0 defaults to **20 N·m joint torque and 30 N Cartesian force**. [Franky 2.1.0 constructor](https://timschneider42.github.io/franky/api/generated/franky.Robot.html)
 
 ### Monitor the robot before configuring jogging
 
 ```bash
 ./connect.sh start
-uv run --locked python cartesian_jog.py --physical --confirm-existing-franky-collision-defaults
+uv run --locked python cartesian_jog.py --monitor-only
 ```
 
-Without workspace bounds, the app displays the measured robot state and keeps jogging disabled. Open `http://127.0.0.1:8080` and read **X, Y, Z (mm)** for the current configured EE position in the robot base frame.
+Monitor-only mode displays the measured robot state and disables jogging. Physical mode also starts in monitor-only mode if the default workspace file is missing and you supply no workspace options. Open `http://127.0.0.1:8080` and read **X, Y, Z (mm)** for the current configured EE position in the robot base frame.
 
 **State read (ms)** reports workstation RPC duration. **Telemetry age (ms)** measures time since that read began. **Delayed telemetry** is informational when physical jogging is available. Physical jogs accept successful state reads with repeated timestamps.
 
@@ -49,7 +49,11 @@ Control RPCs and active telemetry use a 500 ms transport timeout. Each click res
 
 Franka publishes an 855 mm maximum flange reach and FCI joint and motion limits. The app's workspace box describes the permitted **configured EE** position range in your installation. Establish it from the lab's mounting, fixtures, clearances and fitted tool. [FR3 dimensions and workspace](https://franka.de/hubfs/Product%20Manual%20Franka%20Research%203_R02210_1.5.2_EN.pdf#page=52), [FCI limits](https://frankarobotics.github.io/docs/robot_specifications.html#limits-for-franka-research-3-fr3)
 
-Supply the validated limits with `--workspace-min-m` and `--workspace-max-m`, or write them to `workspace.toml` as top-level `min_m` and `max_m` arrays. Use X, Y, Z order in metres. Each minimum must be strictly below its corresponding maximum. Check that the measured starting point lies inside this box. Close the monitor before starting a new physical session.
+By default, physical mode loads `workspace.toml` from the directory containing `cartesian_jog.py`. Put the validated limits in top-level `min_m` and `max_m` arrays. Use X, Y, Z order in metres. Each minimum must be strictly below its corresponding maximum. Check that the measured starting point lies inside this box. Close the monitor before starting a new physical session.
+
+```bash
+uv run --locked python cartesian_jog.py
+```
 
 **Save the bounds once**
 
@@ -58,8 +62,7 @@ uv run --locked python cartesian_jog.py --save-workspace \
   --workspace-min-m "$X_MIN_M" "$Y_MIN_M" "$Z_MIN_M" \
   --workspace-max-m "$X_MAX_M" "$Y_MAX_M" "$Z_MAX_M"
 
-uv run --locked python cartesian_jog.py --physical --saved-workspace \
-  --confirm-existing-franky-collision-defaults
+uv run --locked python cartesian_jog.py --saved-workspace
 ```
 
 Saving records the checked bounds locally without opening a robot session. Use the saved box for the same installation and tool setup. The app checks the robot address and `--no-hand` setting when loading it. If the installation or tool changes, verify the bounds again before using them.
@@ -67,16 +70,15 @@ Saving records the checked bounds locally without opening a robot session. Use t
 **Inline workspace bounds**
 
 ```bash
-uv run --locked python cartesian_jog.py --physical --confirm-existing-franky-collision-defaults \
+uv run --locked python cartesian_jog.py \
   --workspace-min-m "$X_MIN_M" "$Y_MIN_M" "$Z_MIN_M" \
   --workspace-max-m "$X_MAX_M" "$Y_MAX_M" "$Z_MAX_M"
 ```
 
-**Workspace file**
+**Use a different workspace file**
 
 ```bash
-uv run --locked python cartesian_jog.py --physical --workspace workspace.toml \
-  --confirm-existing-franky-collision-defaults
+uv run --locked python cartesian_jog.py --workspace other-workspace.toml
 ```
 
 Use `FRANKY_SSH_TARGET=taco@<current-controller-Wi-Fi-IP> ./connect.sh start` if the DHCP address changes. When finished, close the app before running `./connect.sh stop`. The SSH tunnel forwards workstation `127.0.0.1:18861` to `franka-ctrl` loopback port `18861`. The workstation uses the existing `franky-client` proxy and the controller's running `franky-remote.service`. The controller creates the Franky `Robot` for `192.168.240.55` and runs the FCI loop with its usual real-time enforcement. The Viser process uses a single RPC worker and checks completion of finite Franky motions. [Franky Remote](https://github.com/kvasios/franky-remote), [Franky motion API](https://timschneider42.github.io/franky/api/generated/franky.Robot.html)

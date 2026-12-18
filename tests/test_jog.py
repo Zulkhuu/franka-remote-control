@@ -67,39 +67,70 @@ class PoseTests(unittest.TestCase):
                 Workspace.load(path)
 
     def test_cli_inline_bounds_use_the_workspace_validator(self):
-        physical = ["--physical", "--confirm-existing-franky-collision-defaults"]
         lower = ["--workspace-min-m", "0.35", "-0.05", "0.25"]
         upper = ["--workspace-max-m", "0.45", "0.05", "0.35"]
-        _, workspace = parse_args(physical + lower + upper)
+        _, workspace = parse_args(lower + upper)
         self.assertFalse(workspace.contains(self.pose))
         np.testing.assert_allclose(workspace.lower, [0.35, -0.05, 0.25])
         np.testing.assert_allclose(workspace.upper, [0.45, 0.05, 0.35])
         invalid_upper = ["--workspace-max-m", "0.34", "0.05", "0.35"]
         for bounds in (lower, lower + invalid_upper, lower + upper + ["--workspace", "workspace.toml"]):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                parse_args(physical + bounds)
+                parse_args(bounds)
+
+    def test_physical_workspace_defaults_and_overrides(self):
+        with tempfile.TemporaryDirectory() as directory:
+            default_path = Path(directory) / "workspace.toml"
+            other_path = Path(directory) / "other.toml"
+            with patch("cartesian_jog.DEFAULT_WORKSPACE", default_path):
+                self.assertIsNone(parse_args([])[1])
+                default_path.write_text("min_m = [0.35, -0.05, 0.25]\nmax_m = [0.45, 0.05, 0.35]\n")
+                args, workspace = parse_args([])
+                self.assertTrue(args.physical)
+                np.testing.assert_allclose(workspace.upper, [0.45, 0.05, 0.35])
+                legacy = ["--physical", "--confirm-existing-franky-collision-defaults"]
+                np.testing.assert_allclose(parse_args(legacy)[1].upper, workspace.upper)
+
+                args, workspace = parse_args(["--save-workspace"])
+                self.assertFalse(args.physical)
+                np.testing.assert_allclose(workspace.upper, [0.45, 0.05, 0.35])
+                self.assertIsNone(parse_args(["--monitor-only"])[1])
+                args, workspace = parse_args(["--mock"])
+                self.assertFalse(args.physical)
+                self.assertIsNone(workspace)
+
+                override = ["--workspace", str(other_path)]
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    parse_args(override)
+                other_path.write_text("min_m = [0.35, -0.05, 0.25]\nmax_m = [0.50, 0.10, 0.40]\n")
+                np.testing.assert_allclose(parse_args(override)[1].upper, [0.50, 0.10, 0.40])
+
+                default_path.write_text("min_m = [1, 2, 3]\nmax_m = [1, 3, 4]\n")
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    parse_args([])
+                np.testing.assert_allclose(parse_args(override)[1].upper, [0.50, 0.10, 0.40])
 
     def test_save_workspace_offline_and_reuse_validated_bounds(self):
         save = ["--save-workspace", "--workspace-min-m", "0.35", "-0.05", "0.25",
                 "--workspace-max-m", "0.45", "0.05", "0.35"]
-        physical = ["--physical", "--confirm-existing-franky-collision-defaults"]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / ".jog-workspace.json"
-            with patch("cartesian_jog.SAVED_WORKSPACE", path):
+            with (patch("cartesian_jog.SAVED_WORKSPACE", path),
+                  patch("cartesian_jog.DEFAULT_WORKSPACE", Path(directory) / "workspace.toml")):
                 with patch.object(sys, "argv", ["cartesian_jog.py", *save]), redirect_stdout(io.StringIO()):
                     with patch("cartesian_jog.RemoteRobot") as remote, patch("cartesian_jog.viser.ViserServer") as server:
                         main()
                         remote.assert_not_called()
                         server.assert_not_called()
-                _, bounds = parse_args([*physical, "--saved-workspace"])
+                _, bounds = parse_args(["--saved-workspace"])
                 np.testing.assert_allclose(bounds.lower, [0.35, -0.05, 0.25])
                 np.testing.assert_allclose(bounds.upper, [0.45, 0.05, 0.35])
-                self.assertIsNone(parse_args(physical)[1])
+                self.assertIsNone(parse_args([])[1])
                 with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                    parse_args([*physical, "--saved-workspace", "--no-hand"])
+                    parse_args(["--saved-workspace", "--no-hand"])
                 path.write_text(path.read_text().replace("0.45", "Infinity"))
                 with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                    parse_args([*physical, "--saved-workspace"])
+                    parse_args(["--saved-workspace"])
 
     def test_official_fr3_joint_map_and_mimic(self):
         model = Fr3Model(hand=True)
