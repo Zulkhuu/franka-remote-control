@@ -12,7 +12,7 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
-from jog_pose import ARM_JOINTS, Fr3Model, MAX_DYNAMICS, compose_jog, finite_array, native_pose, rigid_transform
+from jog_pose import ARM_JOINTS, Fr3Model, Home, MAX_DYNAMICS, compose_jog, finite_array, native_pose, rigid_transform
 
 
 LOG = logging.getLogger(__name__)
@@ -35,8 +35,8 @@ READ_STATE = """lambda robot, fields: (lambda s, errors: (
 AFFINE_CHECK = """lambda f, xyz, xyzw: tuple(map(tuple, f.Affine(xyz, xyzw).matrix.tolist()))"""
 
 
-def start_on_controller(api, robot, fields, increment, tool_frame, scale, bounds, idle_speed, expires):
-    """Validate and start one bounded jog in the RPC service thread."""
+def start_on_controller(api, robot, fields, transform, frame, scale, bounds, idle_speed, expires):
+    """Validate and start one Cartesian request in the RPC service thread."""
     if time.monotonic() >= expires:
         return None, "Jog expired before controller validation"
     state = robot.state
@@ -50,7 +50,7 @@ def start_on_controller(api, robot, fields, increment, tool_frame, scale, bounds
     lower, upper = np.asarray(bounds)
     if not np.all((lower <= measured[:3, 3]) & (measured[:3, 3] <= upper)):
         return None, "Measured EE is outside the configured workspace"
-    target = compose_jog(measured, increment, tool_frame)
+    target = rigid_transform(transform) if frame == "Absolute" else compose_jog(measured, transform, frame == "Tool")
     if not np.all((lower <= target[:3, 3]) & (target[:3, 3] <= upper)):
         return None, "Requested EE target is outside the configured workspace"
     motion = api.CartesianMotion(api.Affine(target), api.ReferenceType.Absolute, scale, return_when_finished=True)
@@ -167,8 +167,9 @@ class RemoteRobot:
     def start(self, jog, workspace, *, deadline=None, cancelled=None):
         if workspace is None:
             raise ValueError("Physical jogging requires a validated workspace")
+        transform, frame = (jog.pose, "Absolute") if isinstance(jog, Home) else (jog.increment(), jog.frame)
         # Franky multiplies motion scaling by the robot-wide limit.
-        delta = tuple(map(tuple, jog.increment().tolist()))
+        target_values = tuple(map(tuple, transform.tolist()))
         bounds = (tuple(workspace.lower.tolist()), tuple(workspace.upper.tolist()))
         if deadline is None:
             deadline = time.monotonic() + RPC_TIMEOUT
@@ -188,8 +189,8 @@ class RemoteRobot:
         if remaining <= 0:
             return None, "Jog expired before dispatch"
         try:
-            target, reason = self.start_move(self.api, self.robot, self.error_fields, delta,
-                                             jog.frame == "Tool", jog.dynamics / MAX_DYNAMICS, bounds, IDLE_SPEED,
+            target, reason = self.start_move(self.api, self.robot, self.error_fields, target_values,
+                                             frame, jog.dynamics / MAX_DYNAMICS, bounds, IDLE_SPEED,
                                              controller_now + remaining)
         except TimeoutError as exc:
             raise TimeoutError("Jog dispatch timed out. The controller may have started motion.") from exc
@@ -304,6 +305,7 @@ class RobotWorker:
         self._lock = threading.Condition()
         self._view = View()
         self._clients = set()
+        self._home = None
         self._pending = None  # A reservation is taken at click time; there is no jog queue.
         self._active = self._stop = self._stopping = self._shutdown = False
         self._deadline = time.monotonic() + STARTUP_TIMEOUT
@@ -376,7 +378,14 @@ class RobotWorker:
             if reason or not sample.idle:
                 self._update(message=reason or WAITING_FOR_IDLE)
             else:
+                if self._home is None:
+                    self._home = Home(sample.pose.copy())
                 self._update(owner=client_id, status="idle", message="")
+
+    def submit_home(self, client_id):
+        with self._lock:
+            if self._home is not None:
+                self.submit(client_id, self._home)
 
     def submit(self, client_id, jog):
         with self._lock:

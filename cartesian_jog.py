@@ -77,6 +77,8 @@ def build_panel(client, worker, physical, hand):
     mode = gui.add_text("Robot mode", "—", disabled=True)
     motion = gui.add_text("Motion", "disabled", disabled=True)
     enable = gui.add_button("Enable Jogging", color="teal", disabled=True, visible=worker.jog_available)
+    home = gui.add_button("Home", disabled=True, visible=worker.jog_available,
+                          hint="Return to the end-effector pose recorded the first time jogging was enabled")
     stop = gui.add_button("Stop Motion", color="red", visible=worker.jog_available,
                           hint="Software stop. Use the physical stop in an emergency.")
 
@@ -97,7 +99,7 @@ def build_panel(client, worker, physical, hand):
                     worker.submit(client.client_id, Jog(axis, sign, step, frame.value, dynamics.value))
 
     with gui.add_folder("Requested motion" if worker.jog_available else "Connection details"):
-        request = gui.add_text("Last jog", "—", disabled=True, visible=worker.jog_available)
+        request = gui.add_text("Last request", "—", disabled=True, visible=worker.jog_available)
         message = gui.add_text("Status detail", "—", disabled=True)
     with gui.add_folder("Robot state"):
         gui.add_markdown("Short axes with a white origin show the measured EE. Longer axes with a gold origin show the target."
@@ -118,6 +120,10 @@ def build_panel(client, worker, physical, hand):
     async def activate(_event):
         worker.enable(client.client_id)
 
+    @home.on_click
+    async def go_home(_event):
+        worker.submit_home(client.client_id)
+
     @stop.on_click
     async def halt(_event):
         worker.stop(client.client_id)
@@ -134,6 +140,7 @@ def build_panel(client, worker, physical, hand):
         text(message, view.message or "—")
         enable.disabled = (not worker.jog_available or view.connection not in ("Connected", "Delayed telemetry") or sample is None
                            or not sample.idle or view.owner is not None or view.status == "moving")
+        home.disabled = not ours or view.status != "idle" or sample is None or not sample.idle
         for field in (frame, translation, rotation, dynamics):
             field.disabled = view.status == "moving"
         for handle, value in zip((xyz, rpy, joints1, joints2, force, torque), measurement, strict=True):

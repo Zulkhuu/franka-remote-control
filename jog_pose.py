@@ -10,7 +10,7 @@ from yourdfpy import URDF
 
 
 AXES = ("X", "Y", "Z", "Roll", "Pitch", "Yaw")
-MAX_TRANSLATION_MM = 5.0
+MAX_TRANSLATION_MM = 10.0
 MAX_ROTATION_DEG = 3.0
 MAX_DYNAMICS = 0.05
 MIN_DYNAMICS = 0.01
@@ -95,6 +95,21 @@ class Jog:
     def describe(self):
         unit = "mm" if self.axis < 3 else "°"
         return f"{AXES[self.axis]} {self.sign * self.step:+g} {unit} · {self.frame} · {self.dynamics:g}"
+
+
+@dataclass(frozen=True)
+class Home:
+    pose: np.ndarray
+    dynamics = MIN_DYNAMICS
+
+    def validate(self):
+        rigid_transform(self.pose)
+
+    def target(self, _measured):
+        return self.pose
+
+    def describe(self):
+        return "Home"
 
 
 @dataclass(frozen=True)

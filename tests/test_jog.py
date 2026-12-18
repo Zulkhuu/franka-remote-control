@@ -19,7 +19,7 @@ from scipy.spatial.transform import Rotation
 from viser.transforms import SO3
 
 from cartesian_jog import main, parse_args
-from jog_pose import ARM_JOINTS, FLANGE, Fr3Model, Jog, Workspace, native_pose, rigid_transform, viser_pose
+from jog_pose import ARM_JOINTS, FLANGE, Fr3Model, Home, Jog, Workspace, native_pose, rigid_transform, viser_pose
 from jog_robot import IDLE_SPEED, MockRobot, RemoteRobot, RobotWorker, RPC_TIMEOUT, STATE_MAX_AGE
 
 
@@ -30,8 +30,8 @@ class PoseTests(unittest.TestCase):
         self.pose[:3, 3] = (0.3, -0.1, 0.4)
 
     def test_base_and_tool_translation(self):
-        for frame, delta in [("Base", (0.001, 0, 0)), ("Tool", (0, 0.001, 0))]:
-            moved = Jog(0, 1, 1, frame, 0.05).target(self.pose)
+        for frame, delta in [("Base", (0.01, 0, 0)), ("Tool", (0, 0.01, 0))]:
+            moved = Jog(0, 1, 10, frame, 0.05).target(self.pose)
             np.testing.assert_allclose(moved[:3, 3] - self.pose[:3, 3], delta, atol=1e-12)
             np.testing.assert_array_equal(moved[:3, :3], self.pose[:3, :3])
 
@@ -57,7 +57,7 @@ class PoseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             rigid_transform(self.pose)
         for jog in (Jog(5, 1, 3.1, "Base", 0.05), Jog(0, 1, float("nan"), "Tool", 0.05),
-                    Jog(0, 1, 1, "Base", 0.2)):
+                    Jog(0, 1, 1, "Base", 0.2), Jog(0, 1, 10.1, "Base", 0.05)):
             with self.assertRaises(ValueError):
                 jog.validate()
         with tempfile.TemporaryDirectory() as directory:
@@ -163,6 +163,31 @@ class WorkerTests(unittest.TestCase):
         worker.submit(1, Jog(0, 1, 1, "Base", 0.05))
         self.wait_for(lambda: "outside" in worker.view().message)
         self.assertIsNone(worker.view().target)
+
+    def test_home_returns_to_the_pose_from_first_enable(self):
+        robot = MockRobot(hand=False)
+        initial = robot.sample().pose
+        workspace = Workspace(initial[:3, 3] - 0.02, initial[:3, 3] + 0.02)
+        worker = RobotWorker(lambda _: robot, workspace, 25, False, require_workspace=True)
+        self.addCleanup(worker.close)
+        worker.connected(1)
+        self.wait_for(lambda: worker.view().connection == "Connected")
+        worker.submit_home(1)
+        self.assertIsNone(worker.view().target)
+        worker.enable(1)
+        worker.submit(1, Jog(0, 1, 10, "Base", 0.05))
+        self.wait_for(lambda: worker.view().target is not None and worker.view().status == "idle")
+        moved = worker.view().target
+        np.testing.assert_allclose(moved[:3, 3] - initial[:3, 3], [0.01, 0, 0], atol=1e-12)
+        worker.stop(1)
+        worker.submit_home(1)
+        self.assertIs(worker.view().target, moved)
+        worker.enable(1)
+        worker.submit_home(1)
+        self.wait_for(lambda: worker.view().target is not moved and worker.view().status == "idle")
+        self.assertEqual(worker.view().last_request, "Home")
+        np.testing.assert_allclose(worker.view().target, initial, atol=1e-12)
+        np.testing.assert_allclose(worker.view().sample.pose, initial, atol=1e-4)
 
     def test_physical_jog_waits_for_stationary_state_without_disarming(self):
         class SettlingRobot(MockRobot):
@@ -491,6 +516,18 @@ class ProxyTests(unittest.TestCase):
         np.testing.assert_allclose(robot.sample().pose, target, atol=1e-12)
         robot.stop()
         self.assertTrue(robot.finished())
+        target, reason = robot.start(Home(sample.pose), workspace)
+        self.assertEqual(reason, "")
+        np.testing.assert_allclose(robot.sample().pose, sample.pose, atol=1e-12)
+        np.testing.assert_allclose(target, sample.pose, atol=1e-12)
+        robot.stop()
+        outside_home = sample.pose.copy()
+        outside_home[0, 3] = 0.46
+        target, reason = robot.start(Home(outside_home), workspace)
+        self.assertIsNone(target)
+        self.assertIn("target is outside", reason)
+        self.assertTrue(robot.finished())
+
         target, reason = robot.start(jog, workspace, deadline=time.monotonic() - 0.01)
         self.assertIsNone(target)
         self.assertIn("expired", reason)
