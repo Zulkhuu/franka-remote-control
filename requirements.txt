@@ -1,0 +1,5 @@
+franky-client==0.1.0
+numpy>=1.26,<3
+scipy>=1.13,<2
+viser==1.1.1
+yourdfpy==0.0.60

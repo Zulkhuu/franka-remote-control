@@ -1,0 +1,10 @@
+# Python environments and caches
+/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local robot workspace settings
+/.jog-workspace.json
+/.jog-workspace-*
+/workspace.toml
