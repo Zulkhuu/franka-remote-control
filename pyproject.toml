@@ -1,0 +1,22 @@
+[project]
+name = "franky-remote-client"
+version = "0.1.0"
+description = "Viser Cartesian jogging client for the Franka Research 3"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "franky-client==0.1.0",
+    "numpy>=1.26,<3",
+    "scipy>=1.13,<2",
+    "viser==1.1.1",
+    "yourdfpy==0.0.60",
+]
+
+[dependency-groups]
+dev = ["rpyc>=5.0.0"]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+franky-client = { git = "https://github.com/kvasios/franky-remote.git", rev = "3cdb9927e9fdc2afbbf0ceb0751fc0c5c1841b17" }

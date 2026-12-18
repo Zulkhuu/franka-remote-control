@@ -2,19 +2,24 @@
 
 The Viser app pairs six Cartesian jog rows with a live 3D Franka Research 3 model. It starts with jogging disabled and serves the UI on `127.0.0.1`. The official FR3 arm and white Franka Hand meshes ship with the project. Use `--no-hand` for a bare flange. [Robot description provenance](assets/fr3/SOURCE.md)
 
+## Setup
+
+The project requires Python 3.11 or newer and uses Python 3.12 by default. Install Git and uv, then run the commands below from the repository root. uv can install the default Python version and uses `uv.lock` to create `.venv`. The lockfile pins the Franky client to a specific upstream Git commit. [uv installation](https://docs.astral.sh/uv/getting-started/installation/)
+
+```bash
+uv sync --locked
+```
+
 ## Mock mode
 
 ```bash
-cd /home/zuk/RRE/franky-remote-client
-source .venv/bin/activate
-uv pip install -r requirements.txt
-python cartesian_jog.py --mock
+uv run --locked python cartesian_jog.py --mock
 ```
 
 Open `http://127.0.0.1:8080`. Click **Enable Jogging** to try the buttons. Drag to orbit, scroll to zoom and right-drag to pan. A mock IK solve generates the simulated joint trajectory for each jog. Mock mode needs neither an SSH tunnel nor an import of `franky`.
 
 ```bash
-python -m unittest discover -s tests -v
+uv run --locked python -m unittest discover -s tests -v
 ```
 
 ## Physical mode
@@ -25,7 +30,7 @@ Confirm that the installed Franky `Robot` constructor reapplies the lab's existi
 
 ```bash
 ./connect.sh start
-python cartesian_jog.py --physical --confirm-existing-franky-collision-defaults
+uv run --locked python cartesian_jog.py --physical --confirm-existing-franky-collision-defaults
 ```
 
 Without workspace bounds, the app displays the measured robot state and keeps jogging disabled. Open `http://127.0.0.1:8080` and read **X, Y, Z (mm)** for the current configured EE position in the robot base frame.
@@ -49,11 +54,11 @@ Supply the validated limits with `--workspace-min-m` and `--workspace-max-m`, or
 **Save the bounds once**
 
 ```bash
-python cartesian_jog.py --save-workspace \
+uv run --locked python cartesian_jog.py --save-workspace \
   --workspace-min-m "$X_MIN_M" "$Y_MIN_M" "$Z_MIN_M" \
   --workspace-max-m "$X_MAX_M" "$Y_MAX_M" "$Z_MAX_M"
 
-python cartesian_jog.py --physical --saved-workspace \
+uv run --locked python cartesian_jog.py --physical --saved-workspace \
   --confirm-existing-franky-collision-defaults
 ```
 
@@ -62,7 +67,7 @@ Saving records the checked bounds locally without opening a robot session. Use t
 **Inline workspace bounds**
 
 ```bash
-python cartesian_jog.py --physical --confirm-existing-franky-collision-defaults \
+uv run --locked python cartesian_jog.py --physical --confirm-existing-franky-collision-defaults \
   --workspace-min-m "$X_MIN_M" "$Y_MIN_M" "$Z_MIN_M" \
   --workspace-max-m "$X_MAX_M" "$Y_MAX_M" "$Z_MAX_M"
 ```
@@ -70,7 +75,7 @@ python cartesian_jog.py --physical --confirm-existing-franky-collision-defaults 
 **Workspace file**
 
 ```bash
-python cartesian_jog.py --physical --workspace workspace.toml \
+uv run --locked python cartesian_jog.py --physical --workspace workspace.toml \
   --confirm-existing-franky-collision-defaults
 ```
 
