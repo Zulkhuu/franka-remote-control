@@ -19,8 +19,8 @@ from scipy.spatial.transform import Rotation
 from viser.transforms import SO3
 
 from cartesian_jog import main, parse_args
-from jog_pose import ARM_JOINTS, FLANGE, Fr3Model, Home, Jog, Workspace, native_pose, rigid_transform, viser_pose
-from jog_robot import IDLE_SPEED, MockRobot, RemoteRobot, RobotWorker, RPC_TIMEOUT, STATE_MAX_AGE
+from jog_pose import ARM_JOINTS, FLANGE, Fr3Model, Home, Jog, VelocityJog, Workspace, native_pose, rigid_transform, viser_pose
+from jog_robot import HOLD_TIMEOUT, IDLE_SPEED, MockRobot, RemoteRobot, RobotWorker, RPC_TIMEOUT, STATE_MAX_AGE
 
 
 class PoseTests(unittest.TestCase):
@@ -194,6 +194,36 @@ class WorkerTests(unittest.TestCase):
         worker.submit(1, Jog(0, 1, 1, "Base", 0.05))
         self.wait_for(lambda: "outside" in worker.view().message)
         self.assertIsNone(worker.view().target)
+
+    def test_held_jog_renews_and_stops_on_release_or_missing_updates(self):
+        robot = MockRobot(hand=False)
+        worker = RobotWorker(lambda _: robot, None, 25, False)
+        self.addCleanup(worker.close)
+        worker.connected(1)
+        self.wait_for(lambda: worker.view().connection == "Connected")
+        initial_x = worker.view().sample.pose[0, 3]
+        worker.enable(1)
+        jog = VelocityJog(0, 1, 1, "Base", 0.05)
+        with patch.object(robot, "drive", wraps=robot.drive) as drive:
+            for _ in range(9):
+                worker.hold(1, jog)
+                time.sleep(0.06)
+            self.assertGreater(drive.call_count, 2)
+            self.assertEqual(worker.view().held, (0, 1))
+            worker.release(1, 0, 1)
+            self.wait_for(lambda: worker.view().status == "idle" and worker.view().sample.idle)
+            self.assertEqual(worker.view().owner, 1)
+            self.assertIsNone(worker.view().held)
+            moved_x = worker.view().sample.pose[0, 3] - initial_x
+            self.assertGreater(moved_x, 0.0003)
+            self.assertLess(moved_x, 0.0008)
+
+            worker.hold(1, jog)
+            self.wait_for(lambda: worker.view().sample.mode == "Move")
+            self.wait_for(lambda: worker.view().status == "stopped")
+            self.assertIsNone(worker.view().owner)
+            self.assertIsNone(worker.view().held)
+            self.assertIn("timed out", worker.view().message)
 
     def test_home_moves_to_the_libfranka_example_joint_configuration(self):
         robot = MockRobot(hand=False)
@@ -459,6 +489,7 @@ class ProxyTests(unittest.TestCase):
             advance_stamp = True
             next_xyz = None
             home_xyz = (0.38, 0.1, 0.3)
+            latest_waypoints = None
 
             def __init__(self, addr, relative_dynamics_factor, realtime_config):
                 if (addr, relative_dynamics_factor, realtime_config) != ("mock-only", 0.05, "enforce"):
@@ -493,16 +524,20 @@ class ProxyTests(unittest.TestCase):
             def move(self, motion, asynchronous):
                 if not asynchronous:
                     raise AssertionError("Expected a nonblocking move")
-                if motion is None or motion == "joint stop":
-                    expected_stop = "joint stop" if self.motion_type == "joint" else None
+                if motion is None or isinstance(motion, str):
+                    expected_stop = {"joint": "joint stop", "velocity": "velocity stop"}.get(self.motion_type)
                     if motion != expected_stop:
                         raise AssertionError("Stop command must match the active motion type")
                     self.moving = False
                     return
                 self.moving = True
                 if isinstance(motion, tuple):
-                    self.motion_type, self._state.q = motion
-                    self._state.O_T_EE = self.model.pose("ee", self._state.q, self._state.F_T_EE, self._state.EE_T_K)
+                    self.motion_type, values = motion
+                    if self.motion_type == "joint":
+                        self._state.q = values
+                        self._state.O_T_EE = self.model.pose("ee", values, self._state.F_T_EE, self._state.EE_T_K)
+                    else:
+                        Robot.latest_waypoints = values
                 else:
                     self.motion_type = "cartesian"
                     self._state.O_T_EE = motion
@@ -521,6 +556,11 @@ class ProxyTests(unittest.TestCase):
         api.JointState = np.array
         api.JointMotion = lambda target, reference, scale, return_when_finished: ("joint", target)
         api.JointStopMotion = lambda: "joint stop"
+        api.Duration = int
+        api.Twist = lambda linear=(0, 0, 0), angular=(0, 0, 0): (tuple(linear), tuple(angular))
+        api.CartesianVelocityWaypoint = lambda target, **kwargs: SimpleNamespace(target=target, **kwargs)
+        api.CartesianVelocityWaypointMotion = lambda waypoints, relative_dynamics_factor: ("velocity", waypoints)
+        api.CartesianVelocityStopMotion = lambda: "velocity stop"
         api.Gripper = lambda ip: Gripper()
 
         class FrankyService(rpyc.SlaveService):
@@ -585,6 +625,25 @@ class ProxyTests(unittest.TestCase):
             target, reason = robot.start(Home(), workspace)
         self.assertIsNone(target)
         self.assertIn("target is outside", reason)
+        self.assertTrue(robot.finished())
+
+        drive = VelocityJog(0, 1, 1, "Base", 0.05)
+        accepted, reason = robot.drive(drive, workspace, deadline=time.monotonic() + HOLD_TIMEOUT, cancelled=None)
+        self.assertTrue(accepted, reason)
+        moving, stopping = Robot.latest_waypoints
+        self.assertEqual(moving.target, ((0.001, 0, 0), (0, 0, 0)))
+        self.assertEqual(moving.max_total_duration, moving.hold_target_duration)
+        self.assertGreater(moving.max_total_duration, 0)
+        self.assertLessEqual(moving.max_total_duration, HOLD_TIMEOUT * 1000)
+        self.assertEqual(stopping.target, ((0, 0, 0), (0, 0, 0)))
+        self.assertFalse(robot.finished())
+        robot.stop()
+        self.assertTrue(robot.finished())
+
+        Robot.next_xyz = (0.4499, 0.1, 0.3)
+        accepted, reason = robot.drive(drive, workspace, deadline=time.monotonic() + HOLD_TIMEOUT, cancelled=None)
+        self.assertIsNone(accepted)
+        self.assertIn("workspace limit", reason)
         self.assertTrue(robot.finished())
 
         target, reason = robot.start(jog, workspace, deadline=time.monotonic() - 0.01)

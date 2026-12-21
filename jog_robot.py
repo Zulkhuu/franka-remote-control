@@ -12,7 +12,7 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
-from jog_pose import ARM_JOINTS, Fr3Model, Home, MAX_DYNAMICS, compose_jog, finite_array, native_pose, rigid_transform
+from jog_pose import ARM_JOINTS, Fr3Model, Home, MAX_DYNAMICS, VelocityJog, compose_jog, finite_array, native_pose, rigid_transform
 
 
 LOG = logging.getLogger(__name__)
@@ -21,6 +21,8 @@ TELEMETRY_MAX_AGE = 2.0
 RPC_TIMEOUT = 0.5
 STARTUP_TIMEOUT = 20.0
 IDLE_SPEED = 0.01  # rad/s, measured joint speed
+HOLD_HZ = 10
+HOLD_TIMEOUT = 0.25
 WAITING_FOR_IDLE = "Waiting for the robot to become idle and stationary"
 
 # These fixed helpers use the existing Franky Remote SlaveService. They run in the
@@ -35,16 +37,22 @@ READ_STATE = """lambda robot, fields: (lambda s, errors: (
 AFFINE_CHECK = """lambda f, xyz, xyzw: tuple(map(tuple, f.Affine(xyz, xyzw).matrix.tolist()))"""
 
 
+def controller_state_ready(state, fields, idle_speed, continuing=False):
+    finite_array(state.q, (7,))
+    speed = np.max(np.abs(finite_array(state.dq, (7,))))
+    mode = str(state.robot_mode).rsplit(".", 1)[-1]
+    errors = state.current_errors
+    if any(getattr(errors, name) for name in fields):
+        return False
+    return mode in ("Idle", "Move") if continuing else mode == "Idle" and speed <= idle_speed
+
+
 def start_on_controller(api, robot, fields, target_values, frame, scale, bounds, idle_speed, expires):
     """Validate and start one motion in the RPC service thread."""
     if time.monotonic() >= expires:
         return None, "Jog expired before controller validation"
     state = robot.state
-    errors = state.current_errors
-    finite_array(state.q, (7,))
-    speed = np.max(np.abs(finite_array(state.dq, (7,))))
-    if (str(state.robot_mode).rsplit(".", 1)[-1] != "Idle" or speed > idle_speed
-            or any(getattr(errors, name) for name in fields)):
+    if not controller_state_ready(state, fields, idle_speed):
         return None, "Robot must be idle, stationary and free of active errors"
     measured = rigid_transform(state.O_T_EE.matrix)
     lower, upper = np.asarray(bounds)
@@ -65,6 +73,38 @@ def start_on_controller(api, robot, fields, target_values, frame, scale, bounds,
         return None, "Jog expired before motion dispatch"
     robot.move(motion, asynchronous=True)
     return tuple(map(tuple, target.tolist())), ""
+
+
+def drive_on_controller(api, robot, fields, velocity, tool_frame, scale, continuing, lookahead,
+                        bounds, idle_speed, expires):
+    if time.monotonic() >= expires:
+        return None, "Jog hold expired before controller validation"
+    state = robot.state
+    if not controller_state_ready(state, fields, idle_speed, continuing):
+        return None, "Robot mode or active errors prevent velocity jogging"
+    measured = rigid_transform(state.O_T_EE.matrix)
+    linear, angular = finite_array(velocity, (6,)).reshape(2, 3)
+    if tool_frame:
+        linear, angular = measured[:3, :3] @ linear, measured[:3, :3] @ angular
+    lower, upper = np.asarray(bounds)
+    xyz = measured[:3, 3]
+    projected = xyz + lookahead * linear
+    if not np.all((lower <= xyz) & (xyz <= upper) & (lower <= projected) & (projected <= upper)):
+        return None, "Jog reached the configured workspace limit"
+    remaining_ms = int((expires - time.monotonic()) * 1000)
+    if remaining_ms <= 0:
+        return None, "Jog hold expired before motion dispatch"
+    duration = api.Duration(remaining_ms)
+    # Limit the whole moving waypoint, including acceleration, and end at zero twist.
+    motion = api.CartesianVelocityWaypointMotion([
+        api.CartesianVelocityWaypoint(api.Twist(linear, angular), hold_target_duration=duration,
+                                      max_total_duration=duration),
+        api.CartesianVelocityWaypoint(api.Twist()),
+    ], relative_dynamics_factor=scale)
+    if time.monotonic() >= expires:
+        return None, "Jog hold expired before motion dispatch"
+    robot.move(motion, asynchronous=True)
+    return True, ""
 
 
 @dataclass(frozen=True)
@@ -111,9 +151,11 @@ class RemoteRobot:
             # Use the same NumPy pose math on the controller and in mock mode.
             # Only these fixed functions are evaluated in the service's connection namespace.
             if not monitor_only:
-                helpers = (finite_array, rigid_transform, compose_jog, start_on_controller)
+                helpers = (finite_array, rigid_transform, compose_jog, controller_state_ready,
+                           start_on_controller, drive_on_controller)
                 self.conn.root.execute("import time\nimport numpy as np\n\n" + "\n\n".join(map(inspect.getsource, helpers)))
                 self.start_move = self.conn.root.eval("start_on_controller")
+                self.drive_move = self.conn.root.eval("drive_on_controller")
             check_affine = self.conn.root.eval(AFFINE_CHECK)
             test = np.eye(4)
             test[:3, :3] = Rotation.from_euler("z", 90, degrees=True).as_matrix()
@@ -132,7 +174,7 @@ class RemoteRobot:
             self.controller_clock = self.conn.root.eval("time.monotonic" if not monitor_only else "__import__('time').monotonic")
             self.poll_motion = self.robot.poll_motion
             self.address, self.hand, self.gripper = address, hand, None
-            self._joint_motion = False
+            self._stop_motion_name = "CartesianStopMotion"
         except Exception:
             self.close()
             raise
@@ -173,14 +215,24 @@ class RemoteRobot:
         return self.sample(RPC_TIMEOUT)
 
     def start(self, jog, workspace, *, deadline=None, cancelled=None):
-        if workspace is None:
-            raise ValueError("Physical jogging requires a validated workspace")
-        joint_motion = isinstance(jog, Home)
-        if joint_motion:
+        if isinstance(jog, Home):
             target_values, frame = jog.joints, "Joint"
+            stop_motion_name = "JointStopMotion"
         else:
             target_values, frame = tuple(map(tuple, jog.increment().tolist())), jog.frame
+            stop_motion_name = "CartesianStopMotion"
         # Franky multiplies motion scaling by the robot-wide limit.
+        values = (target_values, frame, jog.dynamics / MAX_DYNAMICS)
+        target, reason = self._dispatch(self.start_move, values, stop_motion_name, workspace, deadline, cancelled)
+        return (rigid_transform(target) if target is not None else None), reason
+
+    def drive(self, jog, workspace, *, deadline, cancelled, continuing=False):
+        values = (jog.velocity(), jog.frame == "Tool", jog.dynamics / MAX_DYNAMICS, continuing, 2 * HOLD_TIMEOUT)
+        return self._dispatch(self.drive_move, values, "CartesianVelocityStopMotion", workspace, deadline, cancelled)
+
+    def _dispatch(self, start, values, stop_motion_name, workspace, deadline, cancelled):
+        if workspace is None:
+            raise ValueError("Physical jogging requires a validated workspace")
         bounds = (tuple(workspace.lower.tolist()), tuple(workspace.upper.tolist()))
         if deadline is None:
             deadline = time.monotonic() + RPC_TIMEOUT
@@ -200,14 +252,11 @@ class RemoteRobot:
         if remaining <= 0:
             return None, "Jog expired before dispatch"
         # Record the control mode before dispatch so a lost reply can still be stopped.
-        self._joint_motion = joint_motion
+        self._stop_motion_name = stop_motion_name
         try:
-            target, reason = self.start_move(self.api, self.robot, self.error_fields, target_values,
-                                             frame, jog.dynamics / MAX_DYNAMICS, bounds, IDLE_SPEED,
-                                             controller_now + remaining)
+            return start(self.api, self.robot, self.error_fields, *values, bounds, IDLE_SPEED, controller_now + remaining)
         except TimeoutError as exc:
             raise TimeoutError("Jog dispatch timed out. The controller may have started motion.") from exc
-        return (rigid_transform(target) if target is not None else None), reason
 
     def finished(self):
         # The C++ implementation returns true once joined, rethrowing a control error.
@@ -215,8 +264,7 @@ class RemoteRobot:
 
     def stop(self):
         if not self.finished():
-            stop_motion = self.api.JointStopMotion() if self._joint_motion else self.api.CartesianStopMotion()
-            self.robot.move(stop_motion, asynchronous=True)
+            self.robot.move(getattr(self.api, self._stop_motion_name)(), asynchronous=True)
 
     def abort(self):
         # Use Franky's preemptive stop if the regular controlled stop cannot be confirmed.
@@ -232,6 +280,7 @@ class MockRobot:
         self.q = np.array([0, -0.45, 0, -2.1, 0, 1.65, np.pi / 4])
         self.start_q = self.end_q = self.q
         self.started = self.duration = 0.0
+        self._velocity_mode = False
         self.joint_limits = np.array([
             [self.model.urdf.joint_map[name].limit.lower, self.model.urdf.joint_map[name].limit.upper]
             for name in ARM_JOINTS
@@ -242,8 +291,12 @@ class MockRobot:
         moving = not self.finished()
         u = np.clip((now - self.started) / self.duration, 0, 1) if self.duration else 1.0
         delta = self.end_q - self.start_q
-        self.q = self.start_q + (u**2 * (3 - 2 * u)) * delta
-        dq = (6 * u * (1 - u) / self.duration) * delta if moving else np.zeros(7)
+        if self._velocity_mode:
+            self.q = self.start_q + u * delta
+            dq = delta / self.duration if moving else np.zeros(7)
+        else:
+            self.q = self.start_q + (u**2 * (3 - 2 * u)) * delta
+            dq = (6 * u * (1 - u) / self.duration) * delta if moving else np.zeros(7)
         return Sample(now, int(now * 1000), "Move" if moving else "Idle", False,
                       self.q, dq, self.model.fk(self.q), self.model.nominal_offset, np.zeros(6))
 
@@ -269,15 +322,7 @@ class MockRobot:
             return None, "Requested EE target is outside the configured workspace"
 
         if end_q is None:
-            def residual(q):
-                current = self.model.fk(q)
-                rotation = Rotation.from_matrix(target[:3, :3].T @ current[:3, :3]).as_rotvec()
-                return np.r_[current[:3, 3] - target[:3, 3], rotation, 1e-3 * (q - self.q)]
-
-            result = least_squares(residual, self.q, bounds=self.joint_limits, max_nfev=25)
-            if np.linalg.norm(result.fun[:6]) > 1e-4:
-                raise ValueError("Mock IK could not reach the requested pose")
-            end_q = result.x
+            end_q = self._solve_ik(target)
         if deadline is not None and time.monotonic() >= deadline:
             return None, "Jog expired before motion dispatch"
         if cancelled is not None and cancelled():
@@ -285,7 +330,40 @@ class MockRobot:
         self.start_q, self.end_q = self.q, end_q
         self.started = time.monotonic()
         self.duration = 0.45 * MAX_DYNAMICS / jog.dynamics
+        self._velocity_mode = False
         return target, ""
+
+    def drive(self, jog, workspace, *, deadline, cancelled, continuing=False):
+        sample = self.sample()
+        if not continuing and not sample.idle:
+            return None, "Robot mode or active errors prevent velocity jogging"
+        if workspace is not None and (not workspace.contains(sample.pose)
+                                      or not workspace.contains(jog.target(sample.pose, 2 * HOLD_TIMEOUT))):
+            return None, "Jog reached the configured workspace limit"
+        duration = deadline - time.monotonic()
+        if duration <= 0:
+            return None, "Jog hold expired before motion dispatch"
+        end_q = self._solve_ik(jog.target(sample.pose, duration))
+        started = time.monotonic()
+        if deadline <= started or (cancelled is not None and cancelled()):
+            return None, "Jog hold ended before motion dispatch"
+        # Keep the simulation moving at the requested rate until this lease ends.
+        current = self.sample().q if continuing else sample.q
+        self.start_q, self.end_q = current, current + (end_q - sample.q) * (deadline - started) / duration
+        self.started, self.duration = started, deadline - started
+        self._velocity_mode = True
+        return True, ""
+
+    def _solve_ik(self, target):
+        def residual(q):
+            current = self.model.fk(q)
+            rotation = Rotation.from_matrix(target[:3, :3].T @ current[:3, :3]).as_rotvec()
+            return np.r_[current[:3, 3] - target[:3, 3], rotation, 1e-3 * (q - self.q)]
+
+        result = least_squares(residual, self.q, bounds=self.joint_limits, max_nfev=25)
+        if np.linalg.norm(result.fun[:6]) > 1e-4:
+            raise ValueError("Mock IK could not reach the requested pose")
+        return result.x
 
     def finished(self):
         return time.monotonic() >= self.started + self.duration
@@ -306,6 +384,7 @@ class View:
     sample: Sample | None = None
     target: np.ndarray | None = None
     owner: int | None = None
+    held: tuple[int, int] | None = None
     status: str = "disabled"
     connection: str = "Connecting"
     last_request: str = "—"
@@ -327,6 +406,8 @@ class RobotWorker:
         self._view = View()
         self._clients = set()
         self._pending = None  # A reservation is taken at click time; there is no jog queue.
+        self._held_jog = None
+        self._hold_deadline = self._sent_hold_deadline = 0.0
         self._active = self._stop = self._stopping = self._shutdown = False
         self._deadline = time.monotonic() + STARTUP_TIMEOUT
         self._thread = threading.Thread(target=self._run, name="robot-worker", daemon=True)
@@ -403,6 +484,30 @@ class RobotWorker:
     def submit_home(self, client_id):
         self.submit(client_id, Home())
 
+    def hold(self, client_id, jog):
+        with self._lock:
+            if self._view.owner != client_id:
+                return
+            if self._held_jog is None:
+                if not self._active and self._pending is None:
+                    self.submit(client_id, jog)
+            elif self._held_jog == jog and time.monotonic() < self._hold_deadline:
+                self._hold_deadline = time.monotonic() + HOLD_TIMEOUT
+                self._lock.notify()
+
+    def release(self, client_id, axis, sign):
+        with self._lock:
+            if self._view.owner == client_id and self._view.held == (axis, sign):
+                self._clear_hold()
+                self._pending = None
+                self._stop = self._active and not self._stopping
+                self._update(status="moving" if self._active else "idle", message="")
+                self._lock.notify()
+
+    def _clear_hold(self):
+        self._held_jog = None
+        self._update(held=None)
+
     def submit(self, client_id, jog):
         with self._lock:
             if not self.jog_available:
@@ -411,7 +516,7 @@ class RobotWorker:
                 if self._view.owner is None and self._view.status in ("disabled", "stopped"):
                     self._update(message="Enable jogging before requesting a move")
                 return
-            if self._pending or self._active or self._stop:
+            if self._pending or self._active or self._stop or self._held_jog is not None:
                 self._update(message="Jog rejected while another request is active")
                 return
             try:
@@ -424,6 +529,11 @@ class RobotWorker:
                 return
             self._pending = jog
             self._jog_deadline = time.monotonic() + self.jog_expiry
+            if isinstance(jog, VelocityJog):
+                self._held_jog = jog
+                self._hold_deadline = time.monotonic() + HOLD_TIMEOUT
+                self._sent_hold_deadline = 0.0
+                self._update(held=(jog.axis, jog.sign), target=None)
             self._update(status="moving", message="Checking current robot state")
             self._lock.notify()
 
@@ -434,6 +544,7 @@ class RobotWorker:
 
     def _request_stop(self, message):
         self._pending = None
+        self._clear_hold()
         self._stop = self._active and not self._stopping
         if self._view.status != "error":
             self._update(owner=None, status="moving" if self._active else "stopped", message=message)
@@ -483,38 +594,63 @@ class RobotWorker:
             if jog is not self._pending or self._shutdown:
                 return
             self._pending = None
-            deadline = self._jog_deadline
+            velocity = isinstance(jog, VelocityJog)
+            deadline = self._hold_deadline if velocity else self._jog_deadline
             if time.monotonic() >= deadline:
-                self._update(status="idle", message="Jog expired before dispatch")
+                if velocity:
+                    self._request_stop("Jog hold signal timed out")
+                else:
+                    self._update(status="idle", message="Jog expired before dispatch")
                 return
             if not self._update_armed_readiness(sample):
+                if velocity:
+                    self._clear_hold()
                 return
-            # Home's backend computes its EE target from the joint goal.
-            if (not isinstance(jog, Home) and self.workspace is not None
+            # The backends validate Home and velocity jogs using the controller state.
+            if (not isinstance(jog, (Home, VelocityJog)) and self.workspace is not None
                     and not self.workspace.contains(jog.target(sample.pose))):
                 self._update(status="idle", message="Requested EE target is outside the configured workspace")
                 return
             # Commit this one RPC. A stop/disconnect after this point preempts it
             # on the next worker iteration without creating a second control owner.
             self._active = True
+            if velocity:
+                self._sent_hold_deadline = deadline
             self._motion_started = time.monotonic()
             self._update(status="moving", message="Checking controller state")
-        def cancelled():
-            with self._lock:
-                return self._stop or self._shutdown or self._view.owner is None
 
-        target, reason = robot.start(jog, self.workspace, deadline=deadline, cancelled=cancelled)
+        start = robot.drive if velocity else robot.start
+        target, reason = start(jog, self.workspace, deadline=deadline, cancelled=self._cancelled)
         with self._lock:
             if target is not None:
                 self._motion_started = time.monotonic()
-                self._update(target=target)
+                if not velocity:
+                    self._update(target=target)
                 if not self._stop:
                     self._update(message="")
             else:
                 self._active = False
-                stopped = self._stop or self._stopping
+                if velocity and self._held_jog is jog:
+                    self._request_stop(reason)
+                    return
+                stopped = (self._stop or self._stopping) and self._view.owner is None
                 self._stop = self._stopping = False
                 self._update(status="stopped" if stopped else "idle", message=reason)
+
+    def _cancelled(self):
+        with self._lock:
+            return self._stop or self._shutdown or self._view.owner is None
+
+    def _renew_hold(self, robot, jog):
+        with self._lock:
+            if self._held_jog is not jog or not self._active:
+                return
+            deadline = self._sent_hold_deadline = self._hold_deadline
+        accepted, reason = robot.drive(jog, self.workspace, deadline=deadline, cancelled=self._cancelled, continuing=True)
+        if accepted is None:
+            with self._lock:
+                if self._held_jog is jog:
+                    self._request_stop(reason)
 
     def _run(self):
         robot = None
@@ -525,8 +661,13 @@ class RobotWorker:
                 with self._lock:
                     if self._shutdown and not self._active:
                         break
-                    if not self._stop and self._pending is None and time.monotonic() < next_read:
-                        self._lock.wait(timeout=max(0.0, next_read - time.monotonic()))
+                    now = time.monotonic()
+                    if self._held_jog is not None and now >= self._hold_deadline:
+                        self._request_stop("Jog hold signal timed out")
+                    renewal = self._held_jog if self._active and self._hold_deadline > self._sent_hold_deadline else None
+                    if not self._stop and self._pending is None and renewal is None and now < next_read:
+                        wake = min(next_read, self._hold_deadline) if self._held_jog is not None else next_read
+                        self._lock.wait(timeout=wake - now)
                         continue
                     stop, jog = self._stop, self._pending
                     if stop:
@@ -537,13 +678,18 @@ class RobotWorker:
                 if self._active and robot.finished():
                     with self._lock:
                         self._active = False
-                        stopped = self._stopping or self._stop
+                        if self._held_jog is not None:
+                            self._request_stop("Jog velocity command expired")
+                        stopped = (self._stopping or self._stop) and self._view.owner is None
                         self._stopping = self._stop = False
-                        self._update(status="stopped" if stopped else "idle")
+                        if self._view.owner is not None or stopped:
+                            self._update(status="stopped" if stopped else "idle")
 
                 if jog is not None:
                     self._start(robot, jog, self._view.sample)
                     continue
+                if renewal is not None:
+                    self._renew_hold(robot, renewal)
                 next_read = time.monotonic() + self.period
                 self._refresh(robot)
                 with self._lock:
@@ -559,6 +705,7 @@ class RobotWorker:
             LOG.exception("Robot worker stopped")
             with self._lock:
                 self._pending = None
+                self._clear_hold()
                 self._update(owner=None, status="error", connection="Fault · restart required", sample=None,
                              message=f"{type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else 'no details'}")
             if robot is not None and self._active:

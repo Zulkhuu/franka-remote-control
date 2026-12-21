@@ -1,6 +1,6 @@
 # FR3 Cartesian jog
 
-The Viser app pairs six Cartesian jog rows with a live 3D Franka Research 3 model. It starts with jogging disabled and serves the UI on `127.0.0.1`. The official FR3 arm and white Franka Hand meshes ship with the project. Use `--no-hand` for a bare flange. [Robot description provenance](assets/fr3/SOURCE.md)
+The Viser app pairs six hold-to-jog Cartesian axes with a live 3D Franka Research 3 model. It starts with jogging disabled and serves the UI on `127.0.0.1`. The official FR3 arm and white Franka Hand meshes ship with the project. Use `--no-hand` for a bare flange. [Robot description provenance](assets/fr3/SOURCE.md)
 
 ## Setup
 
@@ -16,7 +16,7 @@ uv sync --locked
 uv run --locked python cartesian_jog.py --mock
 ```
 
-Open `http://127.0.0.1:8080`. Click **Enable Jogging** to try the buttons. Drag to orbit, scroll to zoom and right-drag to pan. A mock IK solve generates the simulated joint trajectory for each jog. Mock mode needs neither an SSH tunnel nor an import of `franky`.
+Open `http://127.0.0.1:8080`. Click **Enable Jogging**, then hold an axis button to move and release it to stop. Drag to orbit, scroll to zoom and right-drag to pan. A mock IK solve generates the simulated joint motion. Mock mode needs neither an SSH tunnel nor an import of `franky`.
 
 ```bash
 uv run --locked python -m unittest discover -s tests -v
@@ -41,9 +41,9 @@ Monitor-only mode displays the measured robot state and disables jogging. Physic
 | --- | --- | --- |
 | `--display-delay-ms` | 300 | Mark the displayed telemetry as delayed. |
 | `--idle-state-timeout-ms` | 2000 | Wait for an idle telemetry RPC before declaring a fault. |
-| `--jog-expiry-ms` | 750 | Discard a click that cannot start on the controller before its deadline. |
+| `--jog-expiry-ms` | 750 | Discard a Home request that cannot start on the controller before its deadline. |
 
-Control RPCs and active telemetry use a 500 ms transport timeout. Each click reserves at most one request. The controller reads robot state, checks that the robot is idle, stationary, and free of active errors, then validates the measured and target poses against the workspace. It checks the request deadline at entry and immediately before dispatch. This path handles finite button jogs. Continuous teleoperation would need its own controller-side watchdog. This client does not alter any existing controller watchdog or supply an independent disconnect watchdog.
+Control RPCs and active telemetry use a 500 ms transport timeout. The controller checks for idle, stationary, error-free state before starting a move. During a held jog, it checks the measured end-effector position and a short projection along the requested direction against the workspace before renewing the velocity command. Each renewal limits its moving waypoint to the time remaining on the latest 250 ms hold signal, then commands zero velocity. [Franky Cartesian velocity waypoints](https://timschneider42.github.io/franky/api/generated/franky.CartesianVelocityWaypoint.html)
 
 ### Enable physical jogging
 
@@ -83,7 +83,7 @@ uv run --locked python cartesian_jog.py --workspace other-workspace.toml
 
 Use `FRANKY_SSH_TARGET=taco@<current-controller-Wi-Fi-IP> ./connect.sh start` if the DHCP address changes. When finished, close the app before running `./connect.sh stop`. The SSH tunnel forwards workstation `127.0.0.1:18861` to `franka-ctrl` loopback port `18861`. The workstation uses the existing `franky-client` proxy and the controller's running `franky-remote.service`. The controller creates the Franky `Robot` for `192.168.240.55` and runs the FCI loop with its usual real-time enforcement. The Viser process uses a single RPC worker and checks completion of finite Franky motions. [Franky Remote](https://github.com/kvasios/franky-remote), [Franky motion API](https://timschneider42.github.io/franky/api/generated/franky.Robot.html)
 
-Confirm the displayed robot mode, joints and EE pose before enabling jogging. While the robot settles between moves, the browser keeps control and Viser declines jog requests until the arm reports idle and stationary. Each move requires a new click. A stop, browser disconnect, robot error, or measured pose outside the workspace releases control. The controller samples the pose, checks the measured and target positions against the configured workspace, and starts the finite motion in the same RPC call. Translation defaults to 1 mm with a 10 mm cap. Rotation defaults to 1° with a 3° cap. Relative dynamics ranges from 0.01 to 0.05 and defaults to 0.05. Base-frame rotations pivot at the configured EE about stationary base axes. Tool-frame motions use the current configured EE axes. Robot internals use metres and radians. `--rate` sets the requested refresh rate from 5 to 30 Hz, with 25 Hz by default and actual throughput subject to RPC latency.
+Confirm the displayed robot mode, joints and EE pose before enabling jogging. Hold an **X**, **Y**, **Z**, **Roll**, **Pitch**, or **Yaw** direction to move and release to stop. Translation speed defaults to 1 mm/s and is adjustable from 0.1 to 10 mm/s. Rotation speed defaults to 1°/s and is adjustable from 0.1 to 3°/s. Relative dynamics ranges from 0.01 to 0.05 and defaults to 0.05. Base-frame rotations pivot at the configured EE about stationary base axes. Tool-frame motions use the current configured EE axes. After a normal release, the tab keeps control and a new press starts the next move once the arm has settled. A software stop, hold timeout, browser disconnect, robot error, or measured pose outside the workspace releases control. `--rate` sets the requested refresh rate from 5 to 30 Hz, with 25 Hz by default and actual throughput subject to RPC latency.
 
 **Home** moves to the libfranka example's fixed joint configuration of `0°, −45°, 0°, −135°, 0°, 90°, 45°` in J1–J7 order. It uses an absolute joint move with relative dynamics of 0.01. The controller checks the calculated end-effector target against the configured workspace. Check the arm's return path before pressing **Home**. [libfranka example](https://github.com/frankarobotics/libfranka/blob/main/examples/generate_joint_position_motion.cpp), [Franky JointMotion](https://timschneider42.github.io/franky/api/generated/franky.JointMotion.html)
 
@@ -98,4 +98,4 @@ Confirm the displayed robot mode, joints and EE pose before enabling jogging. Wh
 
 **Stop Motion** disarms the tab and requests a controlled stop in the active motion's control mode. Keep the physical stop accessible. Browser disconnect also disarms the controlling tab and requests a stop. A timeout while reading the controller clock discards that click before a motion request is sent. A timeout after the motion request is sent latches a fault and triggers a stop attempt because the controller may have started the move. A stalled startup or lost connection requires restarting the app and enabling explicitly again. The app does not recover Franka errors or resume an interrupted target.
 
-The current server has no validated disconnect watchdog. Wi-Fi or SSH loss can prevent the controller from receiving a client stop request. The last finite move may run to completion. Use physical supervision for every jog. The URDF scene and workspace box support operator feedback. Their checks apply to the configured EE origin and do not provide safety-rated workspace enforcement or collision avoidance for the arm, fingers, tool or swept path.
+Wi-Fi or SSH loss can prevent the controller from receiving a client stop request. A held jog then finishes its last timed waypoint and decelerates to zero. A dispatched Home move may run to completion. Use physical supervision for every move. The URDF scene and workspace box support operator feedback. Their checks apply to the configured EE origin and do not provide safety-rated workspace enforcement or collision avoidance for the arm, fingers, tool or swept path.

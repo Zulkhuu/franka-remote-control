@@ -18,10 +18,10 @@ import viser
 from viser.extras import ViserUrdf
 
 from jog_pose import (
-    AXES, MAX_DYNAMICS, MAX_ROTATION_DEG, MAX_TRANSLATION_MM, MIN_DYNAMICS,
-    Fr3Model, Jog, Workspace, pose_error, viser_pose,
+    AXES, MAX_DYNAMICS, MAX_ROTATION_DEG_S, MAX_TRANSLATION_MM_S, MIN_DYNAMICS,
+    Fr3Model, VelocityJog, Workspace, pose_error, viser_pose,
 )
-from jog_robot import MockRobot, RemoteRobot, RobotWorker
+from jog_robot import HOLD_HZ, MockRobot, RemoteRobot, RobotWorker
 
 
 DEFAULT_WORKSPACE = Path(__file__).resolve().with_name("workspace.toml")
@@ -83,21 +83,26 @@ def build_panel(client, worker, physical, hand):
     stop = gui.add_button("Stop Motion", color="red", visible=worker.jog_available,
                           hint="Software stop. Use the physical stop in an emergency.")
 
+    jog_buttons = {}
     with gui.add_folder("Cartesian controls", visible=worker.jog_available):
         frame = gui.add_dropdown("Reference frame", ("Base", "Tool"), initial_value="Base")
-        translation = gui.add_slider("Translation (mm)", min=0.1, max=MAX_TRANSLATION_MM, step=0.1, initial_value=1.0)
-        rotation = gui.add_slider("Rotation (°)", min=0.1, max=MAX_ROTATION_DEG, step=0.1, initial_value=1.0)
+        translation = gui.add_slider("Translation speed (mm/s)", min=0.1, max=MAX_TRANSLATION_MM_S, step=0.1, initial_value=1.0)
+        rotation = gui.add_slider("Rotation speed (°/s)", min=0.1, max=MAX_ROTATION_DEG_S, step=0.1, initial_value=1.0)
         dynamics = gui.add_slider("Relative dynamics", min=MIN_DYNAMICS, max=MAX_DYNAMICS, step=0.005,
                                   initial_value=0.05)
         for axis, name in enumerate(AXES):
-            buttons = gui.add_button_group(name, ("−", "+"))
+            for sign, symbol in ((-1, "−"), (1, "+")):
+                button = gui.add_button(f"{name} {symbol}", disabled=True, hint="Hold to jog")
+                jog_buttons[axis, sign] = button
 
-            @buttons.on_click
-            async def jog(event, axis=axis):
-                if event.target.value in ("−", "+"):
-                    step = translation.value if axis < 3 else rotation.value
-                    sign = 1 if event.target.value == "+" else -1
-                    worker.submit(client.client_id, Jog(axis, sign, step, frame.value, dynamics.value))
+                @button.on_hold(callback_hz=HOLD_HZ)
+                async def hold_jog(_event, axis=axis, sign=sign):
+                    speed = translation.value if axis < 3 else rotation.value
+                    worker.hold(client.client_id, VelocityJog(axis, sign, speed, frame.value, dynamics.value))
+
+                @button.on_click
+                async def release_jog(_event, axis=axis, sign=sign):
+                    worker.release(client.client_id, axis, sign)
 
     with gui.add_folder("Requested motion" if worker.jog_available else "Connection details"):
         request = gui.add_text("Last request", "—", disabled=True, visible=worker.jog_available)
@@ -141,7 +146,10 @@ def build_panel(client, worker, physical, hand):
         text(message, view.message or "—")
         enable.disabled = (not worker.jog_available or view.connection not in ("Connected", "Delayed telemetry") or sample is None
                            or not sample.idle or view.owner is not None or view.status == "moving")
-        home.disabled = not ours or view.status != "idle" or sample is None or not sample.idle
+        can_jog = ours and view.status == "idle" and sample is not None and sample.idle
+        home.disabled = not can_jog
+        for key, button in jog_buttons.items():
+            button.disabled = not (can_jog or (ours and view.held == key))
         for field in (frame, translation, rotation, dynamics):
             field.disabled = view.status == "moving"
         for handle, value in zip((xyz, rpy, joints1, joints2, force, torque), measurement, strict=True):
@@ -213,9 +221,10 @@ class RobotScene:
             else:
                 self.measurement = ("—",) * 6
                 self.fk_delta = self.tcp_delta = "—"
-            if view.target is not self.last_target and view.target is not None:
-                self.target.position, self.target.wxyz = viser_pose(view.target)
-                self.target.visible = True
+            if view.target is not self.last_target:
+                self.target.visible = view.target is not None
+                if view.target is not None:
+                    self.target.position, self.target.wxyz = viser_pose(view.target)
         self.last_sample, self.last_target, self.last_width = sample, view.target, view.width
 
 

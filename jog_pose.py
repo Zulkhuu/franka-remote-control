@@ -12,6 +12,8 @@ from yourdfpy import URDF
 AXES = ("X", "Y", "Z", "Roll", "Pitch", "Yaw")
 MAX_TRANSLATION_MM = 10.0
 MAX_ROTATION_DEG = 3.0
+MAX_TRANSLATION_MM_S = 10.0
+MAX_ROTATION_DEG_S = 3.0
 MAX_DYNAMICS = 0.05
 MIN_DYNAMICS = 0.01
 ARM_JOINTS = tuple(f"fr3_joint{i}" for i in range(1, 8))
@@ -95,6 +97,38 @@ class Jog:
     def describe(self):
         unit = "mm" if self.axis < 3 else "°"
         return f"{AXES[self.axis]} {self.sign * self.step:+g} {unit} · {self.frame} · {self.dynamics:g}"
+
+
+@dataclass(frozen=True)
+class VelocityJog:
+    axis: int
+    sign: int
+    speed: float
+    frame: str
+    dynamics: float
+
+    def validate(self):
+        if self.axis not in range(6) or self.sign not in (-1, 1):
+            raise ValueError("Invalid jog axis or direction")
+        maximum = MAX_TRANSLATION_MM_S if self.axis < 3 else MAX_ROTATION_DEG_S
+        if not 0 < self.speed <= maximum or self.frame not in ("Base", "Tool"):
+            raise ValueError("Invalid jog speed or reference frame")
+        if not MIN_DYNAMICS <= self.dynamics <= MAX_DYNAMICS:
+            raise ValueError("Relative dynamics is out of range")
+
+    def velocity(self):
+        self.validate()
+        velocity = np.zeros(6)
+        speed = self.speed / 1000 if self.axis < 3 else np.deg2rad(self.speed)
+        velocity[self.axis] = self.sign * speed
+        return tuple(velocity.tolist())
+
+    def target(self, measured, duration):
+        return Jog(self.axis, self.sign, self.speed * duration, self.frame, self.dynamics).target(measured)
+
+    def describe(self):
+        unit = "mm/s" if self.axis < 3 else "°/s"
+        return f"{AXES[self.axis]} {self.sign * self.speed:+g} {unit} · {self.frame}"
 
 
 class Home:
