@@ -24,6 +24,16 @@ from jog_robot import HOLD_TIMEOUT, IDLE_SPEED, MockRobot, RemoteRobot, RobotWor
 
 
 class PoseTests(unittest.TestCase):
+    def test_home_uses_lower_slider_fraction(self):
+        self.assertAlmostEqual(Home(20, 5).dynamics, 0.05)
+        self.assertAlmostEqual(Home(10.05, 5).dynamics, 0.03)
+        self.assertAlmostEqual(Home(20, 2.55).dynamics, 0.03)
+        self.assertAlmostEqual(Home(20, 0.1).dynamics, 0.01)
+        for axis, limit in ((0, 20), (3, 5)):
+            VelocityJog(axis, 1, limit, "Base", 0.05).target(np.eye(4), 2 * HOLD_TIMEOUT)
+            with self.assertRaises(ValueError):
+                VelocityJog(axis, 1, limit + 0.1, "Base", 0.05).validate()
+
     def setUp(self):
         self.pose = np.eye(4)
         self.pose[:3, :3] = Rotation.from_euler("z", 90, degrees=True).as_matrix()

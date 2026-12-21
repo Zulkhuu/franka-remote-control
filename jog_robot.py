@@ -481,8 +481,8 @@ class RobotWorker:
             else:
                 self._update(owner=client_id, status="idle", message="")
 
-    def submit_home(self, client_id):
-        self.submit(client_id, Home())
+    def submit_home(self, client_id, translation_mm_s=0.1, rotation_deg_s=0.1):
+        self.submit(client_id, Home(translation_mm_s, rotation_deg_s))
 
     def hold(self, client_id, jog):
         with self._lock:

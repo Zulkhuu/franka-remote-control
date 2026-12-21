@@ -12,8 +12,8 @@ from yourdfpy import URDF
 AXES = ("X", "Y", "Z", "Roll", "Pitch", "Yaw")
 MAX_TRANSLATION_MM = 10.0
 MAX_ROTATION_DEG = 3.0
-MAX_TRANSLATION_MM_S = 10.0
-MAX_ROTATION_DEG_S = 3.0
+MAX_TRANSLATION_MM_S = 20.0
+MAX_ROTATION_DEG_S = 5.0
 MAX_DYNAMICS = 0.05
 MIN_DYNAMICS = 0.01
 ARM_JOINTS = tuple(f"fr3_joint{i}" for i in range(1, 8))
@@ -131,13 +131,27 @@ class VelocityJog:
         return f"{AXES[self.axis]} {self.sign * self.speed:+g} {unit} · {self.frame}"
 
 
+@dataclass(frozen=True)
 class Home:
     # Starting configuration in libfranka's generate_joint_position_motion.cpp.
     joints = (0.0, -np.pi / 4, 0.0, -3 * np.pi / 4, 0.0, np.pi / 2, np.pi / 4)
-    dynamics = MIN_DYNAMICS
+    translation_mm_s: float = 0.1
+    rotation_deg_s: float = 0.1
+
+    @property
+    def dynamics(self):
+        self.validate()
+        fraction = min(
+            (self.translation_mm_s - 0.1) / (MAX_TRANSLATION_MM_S - 0.1),
+            (self.rotation_deg_s - 0.1) / (MAX_ROTATION_DEG_S - 0.1),
+        )
+        return MIN_DYNAMICS + fraction * (MAX_DYNAMICS - MIN_DYNAMICS)
 
     def validate(self):
         finite_array(self.joints, (7,))
+        if not (0.1 <= self.translation_mm_s <= MAX_TRANSLATION_MM_S
+                and 0.1 <= self.rotation_deg_s <= MAX_ROTATION_DEG_S):
+            raise ValueError("Home speed is outside the slider range")
 
     def describe(self):
         return "Home"

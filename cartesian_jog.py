@@ -79,7 +79,8 @@ def build_panel(client, worker, physical, hand):
     motion = gui.add_text("Motion", "disabled", disabled=True)
     enable = gui.add_button("Enable Jogging", color="teal", disabled=True, visible=worker.jog_available)
     home = gui.add_button("Home", disabled=True, visible=worker.jog_available,
-                          hint="Move to the joint configuration used by the official libfranka examples")
+                          hint="Home scales joint dynamics from 0.01 to 0.05 using the lower slider percentage. "
+                               "Cartesian speeds are not enforced during Home.")
     stop = gui.add_button("Stop Motion", color="red", visible=worker.jog_available,
                           hint="Software stop. Use the physical stop in an emergency.")
 
@@ -128,7 +129,7 @@ def build_panel(client, worker, physical, hand):
 
     @home.on_click
     async def go_home(_event):
-        worker.submit_home(client.client_id)
+        worker.submit_home(client.client_id, translation.value, rotation.value)
 
     @stop.on_click
     async def halt(_event):
