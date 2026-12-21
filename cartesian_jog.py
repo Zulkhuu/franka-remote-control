@@ -79,7 +79,7 @@ def build_panel(client, worker, physical, hand):
     motion = gui.add_text("Motion", "disabled", disabled=True)
     enable = gui.add_button("Enable Jogging", color="teal", disabled=True, visible=worker.jog_available)
     home = gui.add_button("Home", disabled=True, visible=worker.jog_available,
-                          hint="Return to the end-effector pose recorded the first time jogging was enabled")
+                          hint="Move to the joint configuration used by the official libfranka examples")
     stop = gui.add_button("Stop Motion", color="red", visible=worker.jog_available,
                           hint="Software stop. Use the physical stop in an emergency.")
 

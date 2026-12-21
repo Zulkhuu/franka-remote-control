@@ -97,16 +97,13 @@ class Jog:
         return f"{AXES[self.axis]} {self.sign * self.step:+g} {unit} · {self.frame} · {self.dynamics:g}"
 
 
-@dataclass(frozen=True)
 class Home:
-    pose: np.ndarray
+    # Starting configuration in libfranka's generate_joint_position_motion.cpp.
+    joints = (0.0, -np.pi / 4, 0.0, -3 * np.pi / 4, 0.0, np.pi / 2, np.pi / 4)
     dynamics = MIN_DYNAMICS
 
     def validate(self):
-        rigid_transform(self.pose)
-
-    def target(self, _measured):
-        return self.pose
+        finite_array(self.joints, (7,))
 
     def describe(self):
         return "Home"

@@ -195,10 +195,13 @@ class WorkerTests(unittest.TestCase):
         self.wait_for(lambda: "outside" in worker.view().message)
         self.assertIsNone(worker.view().target)
 
-    def test_home_returns_to_the_pose_from_first_enable(self):
+    def test_home_moves_to_the_libfranka_example_joint_configuration(self):
         robot = MockRobot(hand=False)
         initial = robot.sample().pose
-        workspace = Workspace(initial[:3, 3] - 0.02, initial[:3, 3] + 0.02)
+        expected_joints = np.deg2rad([0, -45, 0, -135, 0, 90, 45])
+        home_pose = robot.model.fk(expected_joints)
+        workspace = Workspace(np.minimum(initial[:3, 3], home_pose[:3, 3]) - 0.05,
+                              np.maximum(initial[:3, 3], home_pose[:3, 3]) + 0.05)
         worker = RobotWorker(lambda _: robot, workspace, 25, False, require_workspace=True)
         self.addCleanup(worker.close)
         worker.connected(1)
@@ -215,10 +218,10 @@ class WorkerTests(unittest.TestCase):
         self.assertIs(worker.view().target, moved)
         worker.enable(1)
         worker.submit_home(1)
-        self.wait_for(lambda: worker.view().target is not moved and worker.view().status == "idle")
+        self.wait_for(lambda: (view := worker.view()).target is not moved and view.status == "idle" and view.sample.idle)
         self.assertEqual(worker.view().last_request, "Home")
-        np.testing.assert_allclose(worker.view().target, initial, atol=1e-12)
-        np.testing.assert_allclose(worker.view().sample.pose, initial, atol=1e-4)
+        np.testing.assert_allclose(worker.view().target, home_pose, atol=1e-8)
+        np.testing.assert_allclose(worker.view().sample.q, expected_joints, atol=1e-12)
 
     def test_physical_jog_waits_for_stationary_state_without_disarming(self):
         class SettlingRobot(MockRobot):
@@ -455,6 +458,7 @@ class ProxyTests(unittest.TestCase):
             motion_reply_delay = 0.0
             advance_stamp = True
             next_xyz = None
+            home_xyz = (0.38, 0.1, 0.3)
 
             def __init__(self, addr, relative_dynamics_factor, realtime_config):
                 if (addr, relative_dynamics_factor, realtime_config) != ("mock-only", 0.05, "enforce"):
@@ -464,8 +468,17 @@ class ProxyTests(unittest.TestCase):
                 self._state = SimpleNamespace(time=SimpleNamespace(to_msec=lambda: self.stamp),
                                               robot_mode="RobotMode.Idle", current_errors=Errors(),
                                               q=np.zeros(7), dq=np.zeros(7), O_T_EE=pose,
-                                              F_T_EE=pose, O_F_ext_hat_K=np.zeros(6))
+                                              F_T_EE=pose, EE_T_K=Affine(np.eye(4)), O_F_ext_hat_K=np.zeros(6))
+                self.model = SimpleNamespace(pose=self.pose_at_joints)
                 self.moving = False
+                self.motion_type = None
+
+            def pose_at_joints(self, frame, q, flange_to_ee, ee_to_stiffness):
+                if (frame != "ee" or flange_to_ee is not self._state.F_T_EE
+                        or ee_to_stiffness is not self._state.EE_T_K):
+                    raise AssertionError("Incorrect frame or offsets for the home pose")
+                np.testing.assert_allclose(q, np.deg2rad([0, -45, 0, -135, 0, 90, 45]), atol=1e-12)
+                return Affine(self.home_xyz, (0, 0, 0, 1))
 
             @property
             def state(self):
@@ -480,10 +493,20 @@ class ProxyTests(unittest.TestCase):
             def move(self, motion, asynchronous):
                 if not asynchronous:
                     raise AssertionError("Expected a nonblocking move")
-                self.moving = motion is not None
-                if self.moving:
+                if motion is None or motion == "joint stop":
+                    expected_stop = "joint stop" if self.motion_type == "joint" else None
+                    if motion != expected_stop:
+                        raise AssertionError("Stop command must match the active motion type")
+                    self.moving = False
+                    return
+                self.moving = True
+                if isinstance(motion, tuple):
+                    self.motion_type, self._state.q = motion
+                    self._state.O_T_EE = self.model.pose("ee", self._state.q, self._state.F_T_EE, self._state.EE_T_K)
+                else:
+                    self.motion_type = "cartesian"
                     self._state.O_T_EE = motion
-                    time.sleep(self.motion_reply_delay)
+                time.sleep(self.motion_reply_delay)
 
             def poll_motion(self):
                 return not self.moving
@@ -492,8 +515,12 @@ class ProxyTests(unittest.TestCase):
         api.Affine, api.Errors, api.Robot = Affine, Errors, Robot
         api.RealtimeConfig = SimpleNamespace(Enforce="enforce")
         api.ReferenceType = SimpleNamespace(Absolute=0)
+        api.Frame = SimpleNamespace(EndEffector="ee")
         api.CartesianMotion = lambda target, reference, scale, return_when_finished: target
         api.CartesianStopMotion = lambda: None
+        api.JointState = np.array
+        api.JointMotion = lambda target, reference, scale, return_when_finished: ("joint", target)
+        api.JointStopMotion = lambda: "joint stop"
         api.Gripper = lambda ip: Gripper()
 
         class FrankyService(rpyc.SlaveService):
@@ -547,14 +574,15 @@ class ProxyTests(unittest.TestCase):
         np.testing.assert_allclose(robot.sample().pose, target, atol=1e-12)
         robot.stop()
         self.assertTrue(robot.finished())
-        target, reason = robot.start(Home(sample.pose), workspace)
+        target, reason = robot.start(Home(), workspace)
         self.assertEqual(reason, "")
-        np.testing.assert_allclose(robot.sample().pose, sample.pose, atol=1e-12)
-        np.testing.assert_allclose(target, sample.pose, atol=1e-12)
+        at_home = robot.sample()
+        np.testing.assert_allclose(at_home.q, np.deg2rad([0, -45, 0, -135, 0, 90, 45]), atol=1e-12)
+        np.testing.assert_allclose(target, at_home.pose, atol=1e-12)
+        np.testing.assert_allclose(target[:3, 3], Robot.home_xyz, atol=1e-12)
         robot.stop()
-        outside_home = sample.pose.copy()
-        outside_home[0, 3] = 0.46
-        target, reason = robot.start(Home(outside_home), workspace)
+        with patch.object(Robot, "home_xyz", (0.46, 0.1, 0.3)):
+            target, reason = robot.start(Home(), workspace)
         self.assertIsNone(target)
         self.assertIn("target is outside", reason)
         self.assertTrue(robot.finished())
@@ -566,7 +594,7 @@ class ProxyTests(unittest.TestCase):
 
         Robot.motion_reply_delay = RPC_TIMEOUT + 0.05
         with self.assertRaisesRegex(TimeoutError, "Jog dispatch timed out"):
-            robot.start(jog, workspace)
+            robot.start(Home(), workspace)
         self.assertFalse(robot.finished())
         Robot.motion_reply_delay = 0.0
         robot.stop()

@@ -35,8 +35,8 @@ READ_STATE = """lambda robot, fields: (lambda s, errors: (
 AFFINE_CHECK = """lambda f, xyz, xyzw: tuple(map(tuple, f.Affine(xyz, xyzw).matrix.tolist()))"""
 
 
-def start_on_controller(api, robot, fields, transform, frame, scale, bounds, idle_speed, expires):
-    """Validate and start one Cartesian request in the RPC service thread."""
+def start_on_controller(api, robot, fields, target_values, frame, scale, bounds, idle_speed, expires):
+    """Validate and start one motion in the RPC service thread."""
     if time.monotonic() >= expires:
         return None, "Jog expired before controller validation"
     state = robot.state
@@ -50,10 +50,17 @@ def start_on_controller(api, robot, fields, transform, frame, scale, bounds, idl
     lower, upper = np.asarray(bounds)
     if not np.all((lower <= measured[:3, 3]) & (measured[:3, 3] <= upper)):
         return None, "Measured EE is outside the configured workspace"
-    target = rigid_transform(transform) if frame == "Absolute" else compose_jog(measured, transform, frame == "Tool")
+    if frame == "Joint":
+        joints = finite_array(target_values, (7,))
+        target = rigid_transform(robot.model.pose(api.Frame.EndEffector, joints, state.F_T_EE, state.EE_T_K).matrix)
+    else:
+        target = compose_jog(measured, target_values, frame == "Tool")
     if not np.all((lower <= target[:3, 3]) & (target[:3, 3] <= upper)):
         return None, "Requested EE target is outside the configured workspace"
-    motion = api.CartesianMotion(api.Affine(target), api.ReferenceType.Absolute, scale, return_when_finished=True)
+    if frame == "Joint":
+        motion = api.JointMotion(api.JointState(joints), api.ReferenceType.Absolute, scale, return_when_finished=True)
+    else:
+        motion = api.CartesianMotion(api.Affine(target), api.ReferenceType.Absolute, scale, return_when_finished=True)
     if time.monotonic() >= expires:
         return None, "Jog expired before motion dispatch"
     robot.move(motion, asynchronous=True)
@@ -125,6 +132,7 @@ class RemoteRobot:
             self.controller_clock = self.conn.root.eval("time.monotonic" if not monitor_only else "__import__('time').monotonic")
             self.poll_motion = self.robot.poll_motion
             self.address, self.hand, self.gripper = address, hand, None
+            self._joint_motion = False
         except Exception:
             self.close()
             raise
@@ -167,9 +175,12 @@ class RemoteRobot:
     def start(self, jog, workspace, *, deadline=None, cancelled=None):
         if workspace is None:
             raise ValueError("Physical jogging requires a validated workspace")
-        transform, frame = (jog.pose, "Absolute") if isinstance(jog, Home) else (jog.increment(), jog.frame)
+        joint_motion = isinstance(jog, Home)
+        if joint_motion:
+            target_values, frame = jog.joints, "Joint"
+        else:
+            target_values, frame = tuple(map(tuple, jog.increment().tolist())), jog.frame
         # Franky multiplies motion scaling by the robot-wide limit.
-        target_values = tuple(map(tuple, transform.tolist()))
         bounds = (tuple(workspace.lower.tolist()), tuple(workspace.upper.tolist()))
         if deadline is None:
             deadline = time.monotonic() + RPC_TIMEOUT
@@ -188,6 +199,8 @@ class RemoteRobot:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None, "Jog expired before dispatch"
+        # Record the control mode before dispatch so a lost reply can still be stopped.
+        self._joint_motion = joint_motion
         try:
             target, reason = self.start_move(self.api, self.robot, self.error_fields, target_values,
                                              frame, jog.dynamics / MAX_DYNAMICS, bounds, IDLE_SPEED,
@@ -202,7 +215,8 @@ class RemoteRobot:
 
     def stop(self):
         if not self.finished():
-            self.robot.move(self.api.CartesianStopMotion(), asynchronous=True)
+            stop_motion = self.api.JointStopMotion() if self._joint_motion else self.api.CartesianStopMotion()
+            self.robot.move(stop_motion, asynchronous=True)
 
     def abort(self):
         # Use Franky's preemptive stop if the regular controlled stop cannot be confirmed.
@@ -245,23 +259,30 @@ class MockRobot:
             return None, "Robot must be idle, stationary and free of active errors"
         if workspace is not None and not workspace.contains(sample.pose):
             return None, "Measured EE is outside the configured workspace"
-        target = jog.target(sample.pose)
+        if isinstance(jog, Home):
+            end_q = finite_array(jog.joints, (7,))
+            target = self.model.fk(end_q)
+        else:
+            end_q = None
+            target = jog.target(sample.pose)
         if workspace is not None and not workspace.contains(target):
             return None, "Requested EE target is outside the configured workspace"
 
-        def residual(q):
-            current = self.model.fk(q)
-            rotation = Rotation.from_matrix(target[:3, :3].T @ current[:3, :3]).as_rotvec()
-            return np.r_[current[:3, 3] - target[:3, 3], rotation, 1e-3 * (q - self.q)]
+        if end_q is None:
+            def residual(q):
+                current = self.model.fk(q)
+                rotation = Rotation.from_matrix(target[:3, :3].T @ current[:3, :3]).as_rotvec()
+                return np.r_[current[:3, 3] - target[:3, 3], rotation, 1e-3 * (q - self.q)]
 
-        result = least_squares(residual, self.q, bounds=self.joint_limits, max_nfev=25)
-        if np.linalg.norm(result.fun[:6]) > 1e-4:
-            raise ValueError("Mock IK could not reach the requested pose")
+            result = least_squares(residual, self.q, bounds=self.joint_limits, max_nfev=25)
+            if np.linalg.norm(result.fun[:6]) > 1e-4:
+                raise ValueError("Mock IK could not reach the requested pose")
+            end_q = result.x
         if deadline is not None and time.monotonic() >= deadline:
             return None, "Jog expired before motion dispatch"
         if cancelled is not None and cancelled():
             return None, "Jog cancelled before dispatch"
-        self.start_q, self.end_q = self.q, result.x
+        self.start_q, self.end_q = self.q, end_q
         self.started = time.monotonic()
         self.duration = 0.45 * MAX_DYNAMICS / jog.dynamics
         return target, ""
@@ -305,7 +326,6 @@ class RobotWorker:
         self._lock = threading.Condition()
         self._view = View()
         self._clients = set()
-        self._home = None
         self._pending = None  # A reservation is taken at click time; there is no jog queue.
         self._active = self._stop = self._stopping = self._shutdown = False
         self._deadline = time.monotonic() + STARTUP_TIMEOUT
@@ -378,14 +398,10 @@ class RobotWorker:
             if reason or not sample.idle:
                 self._update(message=reason or WAITING_FOR_IDLE)
             else:
-                if self._home is None:
-                    self._home = Home(sample.pose.copy())
                 self._update(owner=client_id, status="idle", message="")
 
     def submit_home(self, client_id):
-        with self._lock:
-            if self._home is not None:
-                self.submit(client_id, self._home)
+        self.submit(client_id, Home())
 
     def submit(self, client_id, jog):
         with self._lock:
@@ -473,8 +489,9 @@ class RobotWorker:
                 return
             if not self._update_armed_readiness(sample):
                 return
-            target = jog.target(sample.pose)
-            if self.workspace is not None and not self.workspace.contains(target):
+            # Home's backend computes its EE target from the joint goal.
+            if (not isinstance(jog, Home) and self.workspace is not None
+                    and not self.workspace.contains(jog.target(sample.pose))):
                 self._update(status="idle", message="Requested EE target is outside the configured workspace")
                 return
             # Commit this one RPC. A stop/disconnect after this point preempts it
